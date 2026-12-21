@@ -1,3 +1,6 @@
+from decimal import Decimal, InvalidOperation
+from sqlalchemy.exc import SQLAlchemyError
+
 from .errors import PortfolioTrackerError
 
 
@@ -32,11 +35,11 @@ def run_cli(assets, portfolios, trading, logger=None):
                     print(f"{ticker} | {name} | {price}")
             elif choice == "3":
                 ticker = input("Ticker: ")
-                price = float(input("Price: "))
+                price = Decimal(input("Price: "))
                 assets.set_price(ticker, price)
                 norm = ticker.strip().upper()
                 if logger:
-                    logger.info("Set price for %s to %.2f", norm, float(price))
+                    logger.info("Set price for %s to %.2f", norm, price)
                 print("Price updated.")
             elif choice == "4":
                 p = portfolios.create_portfolio(input("Name: "), input("Strategy: "))
@@ -78,7 +81,7 @@ def run_cli(assets, portfolios, trading, logger=None):
                 print(f"Unrealized gain ({label}): {view['total_unrealized_gain']:.2f}")
                 print(f"Realized gain: {view['realized_gain']:.2f}")
             elif choice == "9":
-                amount = float(input("Amount: "))
+                amount = Decimal(input("Amount: "))
                 bal = trading.deposit_cash(amount)
                 if logger:
                     logger.info("Deposited %.2f; cash balance now %.2f", amount, bal)
@@ -91,8 +94,8 @@ def run_cli(assets, portfolios, trading, logger=None):
             elif choice == "11":
                 trade = trading.buy(
                     input("Ticker: "),
-                    float(input("Quantity: ")),
-                    float(input("Price: ")),
+                    Decimal(input("Quantity: ")),
+                    Decimal(input("Price: ")),
                 )
                 if logger:
                     logger.info(
@@ -106,8 +109,8 @@ def run_cli(assets, portfolios, trading, logger=None):
             elif choice == "12":
                 trade = trading.sell(
                     input("Ticker: "),
-                    float(input("Quantity: ")),
-                    float(input("Price: ")),
+                    Decimal(input("Quantity: ")),
+                    Decimal(input("Price: ")),
                 )
                 if logger:
                     logger.info(
@@ -126,7 +129,7 @@ def run_cli(assets, portfolios, trading, logger=None):
                 if logger:
                     logger.warning("Rejected invalid menu choice: '%s'", choice)
                 print("Invalid option.")
-        except ValueError as err:
+        except (ValueError, InvalidOperation) as err:
             if logger:
                 logger.warning("Rejected invalid numeric input on option %s: %s", choice, err)
             print("Please enter a valid number.")
@@ -134,3 +137,7 @@ def run_cli(assets, portfolios, trading, logger=None):
             if logger:
                 logger.warning("Rejected request on option %s: %s", choice, err)
             print(f"Error: {err}")
+        except SQLAlchemyError as err:
+            if logger:
+                logger.exception("Database error on option %s: %s", choice, err)
+            print("A database error occurred while processing your request.")
