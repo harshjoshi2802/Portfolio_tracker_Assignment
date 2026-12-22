@@ -1,48 +1,42 @@
-from decimal import Decimal
-
-from .errors import DuplicateTickerError, InvalidPriceError, UnknownTickerError
+from .errors import DuplicateTickerError, UnknownTickerError
 from .storage import (
     SessionLocal,
     get_asset_by_ticker,
-    list_assets,
-    register_asset,
+    list_assets as repo_list_assets,
+    register_asset as repo_register_asset,
     session_scope,
-    update_asset_price,
 )
 
 
 class AssetService:
-    def __init__(self, session_factory=SessionLocal):
-        self._session_factory = session_factory
 
-    def add_asset(self, ticker, name):
-        ticker_name = ticker.strip().upper()
-        with session_scope(self._session_factory) as session:
-            if get_asset_by_ticker(session, ticker_name) is not None:
-                raise DuplicateTickerError(f"{ticker_name} already exists")
-            asset = register_asset(session, ticker_name, name)
+    def __init__(self, session_factory=SessionLocal):
+        self.session_factory = session_factory
+
+    @staticmethod
+    def normalize_ticker(ticker: str) -> str:
+        return (ticker or "").strip().upper()
+
+    def add_asset(self, ticker: str, name: str):
+        norm_ticker = self.normalize_ticker(ticker)
+        clean_name = (name or "").strip()
+        if not norm_ticker or not clean_name:
+            raise ValueError("Ticker and asset name are required.")
+
+        with session_scope(self.session_factory) as session:
+            if get_asset_by_ticker(session, norm_ticker) is not None:
+                raise DuplicateTickerError(f"Asset '{norm_ticker}' already exists.")
+            return repo_register_asset(session, ticker=norm_ticker, name=clean_name)
+
+    def get_asset(self, ticker: str):
+        norm_ticker = self.normalize_ticker(ticker)
+        with session_scope(self.session_factory) as session:
+            asset = get_asset_by_ticker(session, norm_ticker)
+            if asset is None:
+                raise UnknownTickerError(f"Unknown ticker '{norm_ticker}'.")
             return asset
 
-    def set_price(self, ticker, price):
-        ticker_name = ticker.strip().upper()
-        with session_scope(self._session_factory) as session:
-            asset = get_asset_by_ticker(session, ticker_name)
-            if asset is None:
-                raise UnknownTickerError(f"{ticker_name} does not exist")
-
-            if isinstance(price, bool) or not isinstance(price, (int, Decimal)):
-                raise InvalidPriceError(f"{price} is not a valid price")
-
-            decimal_price = Decimal(price) if isinstance(price, int) else price
-
-            if not decimal_price.is_finite() or decimal_price < 0:
-                raise InvalidPriceError(f"{price} is not a valid price")
-
-            update_asset_price(session, asset, decimal_price)
-
-    def list_assets(self):
-        results = []
-        with session_scope(self._session_factory) as session:
-            for asset in list_assets(session):
-                results.append((asset.ticker, asset.name, asset.current_price))
-        return results
+    def list_assets(self) -> list[tuple[str, str]]:
+        with session_scope(self.session_factory) as session:
+            assets = repo_list_assets(session)
+            return [(a.ticker, a.name) for a in assets]

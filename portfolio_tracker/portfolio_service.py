@@ -1,12 +1,11 @@
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 from .errors import (
     DuplicatePortfolioError,
-    NoSelectedPortfolioError,
     PortfolioHasSharesError,
     UnknownPortfolioError,
 )
-from .portfolio import Portfolio, Position
+from .market_data import MarketDataError, fetch_quote_price
 from .storage import (
     SessionLocal,
     create_portfolio as repo_create_portfolio,
@@ -19,192 +18,173 @@ from .storage import (
     session_scope,
 )
 
+CASH_QUANT = Decimal("0.01")
+QTY_QUANT = Decimal("0.000001")
+PRICE_QUANT = Decimal("0.0001")
 
-def _replay_trades(trades) -> tuple[dict[str, Position], Decimal]:
-    state: dict[str, dict[str, Decimal]] = {}
-    realized_gain = Decimal("0.00")
 
-    for trade in trades:
-        raw_ticker = trade.asset.ticker if trade.asset is not None else str(trade.asset_id)
-        ticker = raw_ticker.strip().upper()
-
-        if ticker not in state:
-            state[ticker] = {
-                "quantity": Decimal("0"),
-                "avg_cost": Decimal("0"),
-            }
-
-        entry = state[ticker]
-        qty = Decimal(trade.quantity)
-        price = Decimal(trade.price)
-        current_qty = entry["quantity"]
-        current_avg = entry["avg_cost"]
-
-        if trade.side == "BUY":
-            total_cost = (current_qty * current_avg) + (qty * price)
-            new_qty = current_qty + qty
-            entry["quantity"] = new_qty
-            entry["avg_cost"] = total_cost / new_qty if new_qty > 0 else Decimal("0")
-        elif trade.side == "SELL":
-            realized_gain += (price - current_avg) * qty
-            new_qty = current_qty - qty
-            entry["quantity"] = new_qty
-            if new_qty == 0:
-                entry["avg_cost"] = Decimal("0")
-
-    positions: dict[str, Position] = {}
-    for ticker, entry in state.items():
-        qty = entry["quantity"]
-        avg_cost = entry["avg_cost"]
-        if qty > 0:
-            positions[ticker] = Position(ticker, quantity=qty, avg_cost=avg_cost)
-
-    return positions, realized_gain
+def _quantize(value: Decimal, scale: Decimal) -> Decimal:
+    return Decimal(value).quantize(scale, rounding=ROUND_HALF_UP)
 
 
 class PortfolioService:
-    def __init__(self, asset_service, trading_service=None, session_factory=SessionLocal):
-        if asset_service is None:
-            raise ValueError("asset_service is required.")
-        self._session_factory = session_factory
-        self.selected_portfolio: Portfolio | None = None
+
+    def __init__(self, asset_service=None, session_factory=SessionLocal, quote_fetcher=fetch_quote_price):
         self.asset_service = asset_service
+        self.session_factory = session_factory
+        self.quote_fetcher = quote_fetcher
+
+    def attach_trading_service(self, trading_service) -> None:
         self.trading_service = trading_service
 
-    def attach_trading_service(self, trading_service):
-        self.trading_service = trading_service
+    def create_portfolio(self, name: str, strategy: str):
+        clean_name = (name or "").strip()
+        clean_strategy = (strategy or "").strip()
+        if not clean_name or not clean_strategy:
+            raise ValueError("Portfolio name and strategy are required.")
 
-    def create_portfolio(self, name, strategy):
-        with session_scope(self._session_factory) as session:
-            if get_portfolio_by_name(session, name) is not None:
-                raise DuplicatePortfolioError(f"Portfolio with name {name} already exists")
-            db_portfolio = repo_create_portfolio(session, name, strategy)
-            return Portfolio(db_portfolio.name, db_portfolio.strategy)
+        with session_scope(self.session_factory) as session:
+            if get_portfolio_by_name(session, clean_name) is not None:
+                raise DuplicatePortfolioError(f"Portfolio '{clean_name}' already exists.")
+            return repo_create_portfolio(session, name=clean_name, strategy=clean_strategy)
 
-    def get_portfolio(self, name):
-        with session_scope(self._session_factory) as session:
-            db_portfolio = get_portfolio_by_name(session, name)
-            if db_portfolio is None:
-                raise UnknownPortfolioError(f"Portfolio with name {name} does not exist")
-            portfolio = Portfolio(db_portfolio.name, db_portfolio.strategy)
+    def get_portfolio(self, name: str):
+        clean_name = (name or "").strip()
+        with session_scope(self.session_factory) as session:
+            portfolio = get_portfolio_by_name(session, clean_name)
+            if portfolio is None:
+                raise UnknownPortfolioError(f"Unknown portfolio '{clean_name}'.")
+            return portfolio
 
-        self.selected_portfolio = portfolio
-        return portfolio
-
-    def list_portfolios(self):
-        selected_name = (
-            self.selected_portfolio.name if self.selected_portfolio is not None else None
-        )
-        with session_scope(self._session_factory) as session:
+    def list_portfolios(self) -> list[tuple[str, str]]:
+        with session_scope(self.session_factory) as session:
             portfolios = repo_list_portfolios(session)
-            return [
-                (portfolio.name, portfolio.strategy, portfolio.name == selected_name)
-                for portfolio in portfolios
-            ]
+            return [(p.name, p.strategy) for p in portfolios]
 
-    def delete_portfolio(self, name):
-        clear_selected = False
-        with session_scope(self._session_factory) as session:
-            db_portfolio = get_portfolio_by_name(session, name)
-            if db_portfolio is None:
-                raise UnknownPortfolioError(f"Portfolio with name {name} does not exist")
+    def _compute_holdings_and_realized(self, session, portfolio_id: int):
+        trades = get_ordered_trades(session, portfolio_id=portfolio_id)
+        positions: dict[str, dict[str, Decimal]] = {}
+        realized_gain = Decimal("0.00")
 
-            trades = get_ordered_trades(session, portfolio_id=db_portfolio.id)
-            positions, _ = _replay_trades(trades)
-            if any(position.quantity > 0 for position in positions.values()):
+        for trade in trades:
+            raw_ticker = trade.asset.ticker if trade.asset is not None else str(trade.asset_id)
+            ticker = raw_ticker.strip().upper()
+            qty = _quantize(Decimal(trade.quantity), QTY_QUANT)
+            price = _quantize(Decimal(trade.price), PRICE_QUANT)
+            side = (trade.side or "").upper()
+
+            if ticker not in positions:
+                positions[ticker] = {
+                    "quantity": Decimal("0.000000"),
+                    "avg_cost": Decimal("0.000000"),
+                }
+
+            pos = positions[ticker]
+            if side == "BUY":
+                old_qty = pos["quantity"]
+                new_qty = _quantize(old_qty + qty, QTY_QUANT)
+                total_cost = (old_qty * pos["avg_cost"]) + (qty * price)
+                pos["avg_cost"] = total_cost / new_qty if new_qty > 0 else Decimal("0.000000")
+                pos["quantity"] = new_qty
+            elif side == "SELL":
+                gain = (price - pos["avg_cost"]) * qty
+                realized_gain = _quantize(realized_gain + gain, CASH_QUANT)
+                new_qty = _quantize(pos["quantity"] - qty, QTY_QUANT)
+                pos["quantity"] = new_qty
+                if new_qty == 0:
+                    pos["avg_cost"] = Decimal("0.000000")
+
+        active_positions: dict[str, dict[str, Decimal]] = {}
+        for ticker, pos in positions.items():
+            if pos["quantity"] > 0 and get_asset_by_ticker(session, ticker) is not None:
+                active_positions[ticker] = pos
+
+        return active_positions, realized_gain
+
+    def delete_portfolio(self, name: str) -> None:
+        clean_name = (name or "").strip()
+        with session_scope(self.session_factory) as session:
+            portfolio = get_portfolio_by_name(session, clean_name)
+            if portfolio is None:
+                raise UnknownPortfolioError(f"Unknown portfolio '{clean_name}'.")
+
+            active_positions, _ = self._compute_holdings_and_realized(session, portfolio.id)
+            if active_positions:
                 raise PortfolioHasSharesError(
-                    f"Cannot delete portfolio with name {name} because it has shares."
+                    f"Cannot delete portfolio '{clean_name}' while it still holds shares."
                 )
 
-            repo_delete_portfolio(session, db_portfolio)
-            if self.selected_portfolio is not None and self.selected_portfolio.name == name:
-                clear_selected = True
+            repo_delete_portfolio(session, portfolio)
 
-        if clear_selected:
-            self.selected_portfolio = None
+    def get_portfolio_view(self, name: str) -> dict:
+        clean_name = (name or "").strip()
+        with session_scope(self.session_factory) as session:
+            portfolio = get_portfolio_by_name(session, clean_name)
+            if portfolio is None:
+                raise UnknownPortfolioError(f"Unknown portfolio '{clean_name}'.")
 
-    def get_selected_portfolio_view(self):
-        if self.selected_portfolio is None:
-            raise NoSelectedPortfolioError("No portfolio is currently selected.")
+            active_positions, realized_gain = self._compute_holdings_and_realized(
+                session, portfolio.id
+            )
+            cash_record = get_shared_cash(session)
+            cash_balance = _quantize(
+                Decimal(cash_record.balance) if cash_record is not None else Decimal("0.00"),
+                CASH_QUANT,
+            )
 
-        selected_name = self.selected_portfolio.name
+        holdings = []
+        excluded_tickers: list[str] = []
+        total_market_value = Decimal("0.00")
+        total_unrealized_gain = Decimal("0.00")
 
-        with session_scope(self._session_factory) as session:
-            db_portfolio = get_portfolio_by_name(session, selected_name)
-            if db_portfolio is None:
-                self.selected_portfolio = None
-                raise NoSelectedPortfolioError("No portfolio is currently selected.")
+        for ticker, pos in sorted(active_positions.items()):
+            qty = _quantize(pos["quantity"], QTY_QUANT)
+            avg_cost = pos["avg_cost"]
 
-            trades = get_ordered_trades(session, portfolio_id=db_portfolio.id)
-            positions, realized_gain = _replay_trades(trades)
-
-            holdings = []
-            total_market_value = Decimal("0.00")
-            total_unrealized_gain = Decimal("0.00")
-            active_holdings_count = 0
-            priced_holdings_count = 0
-
-            for ticker, position in positions.items():
-                if position.quantity <= 0:
-                    continue
-
-                active_holdings_count += 1
-                asset = get_asset_by_ticker(session, ticker)
-                current_price = asset.current_price if asset is not None else None
-
-                if current_price is None:
-                    market_value = None
-                    unrealized_gain = None
-                else:
-                    priced_holdings_count += 1
-                    price_dec = (
-                        current_price
-                        if isinstance(current_price, Decimal)
-                        else Decimal(str(current_price))
-                    )
-                    market_value = position.quantity * price_dec
-                    unrealized_gain = (price_dec - position.avg_cost) * position.quantity
-                    total_market_value += market_value
-                    total_unrealized_gain += unrealized_gain
-
+            try:
+                live_price = _quantize(self.quote_fetcher(ticker), PRICE_QUANT)
+            except MarketDataError:
+                excluded_tickers.append(ticker)
                 holdings.append(
                     {
                         "ticker": ticker,
-                        "quantity": position.quantity,
-                        "avg_cost": position.avg_cost,
-                        "current_price": current_price,
-                        "market_value": market_value,
-                        "unrealized_gain": unrealized_gain,
+                        "quantity": qty,
+                        "avg_cost": avg_cost,
+                        "current_price": None,
+                        "market_value": None,
+                        "unrealized_gain": None,
                     }
                 )
+                continue
 
-            if active_holdings_count == 0:
-                totals_label = "all holdings"
-                displayed_market_value = Decimal("0.00")
-                displayed_unrealized_gain = Decimal("0.00")
-            elif priced_holdings_count == active_holdings_count:
-                totals_label = "all holdings"
-                displayed_market_value = total_market_value
-                displayed_unrealized_gain = total_unrealized_gain
-            elif priced_holdings_count > 0:
-                totals_label = "priced holdings only"
-                displayed_market_value = total_market_value
-                displayed_unrealized_gain = total_unrealized_gain
-            else:
-                totals_label = "priced holdings only"
-                displayed_market_value = Decimal("0.00")
-                displayed_unrealized_gain = Decimal("0.00")
+            market_value = qty * live_price
+            unrealized_gain = (live_price - avg_cost) * qty
 
-            cash_record = get_shared_cash(session)
-            cash_balance = cash_record.balance if cash_record is not None else Decimal("0.00")
+            holdings.append(
+                {
+                    "ticker": ticker,
+                    "quantity": qty,
+                    "avg_cost": avg_cost,
+                    "current_price": live_price,
+                    "market_value": market_value,
+                    "unrealized_gain": unrealized_gain,
+                }
+            )
+            total_market_value = _quantize(total_market_value + market_value, CASH_QUANT)
+            total_unrealized_gain = _quantize(
+                total_unrealized_gain + unrealized_gain, CASH_QUANT
+            )
 
-            return {
-                "name": db_portfolio.name,
-                "strategy": db_portfolio.strategy,
-                "cash": cash_balance,
-                "holdings": holdings,
-                "totals_label": totals_label,
-                "total_market_value": displayed_market_value,
-                "total_unrealized_gain": displayed_unrealized_gain,
-                "realized_gain": realized_gain,
-            }
+        totals_label = "priced holdings only" if excluded_tickers else "all holdings"
+
+        return {
+            "name": portfolio.name,
+            "strategy": portfolio.strategy,
+            "cash": cash_balance,
+            "holdings": holdings,
+            "excluded_tickers": excluded_tickers,
+            "total_market_value": total_market_value,
+            "total_unrealized_gain": total_unrealized_gain,
+            "realized_gain": realized_gain,
+            "totals_label": totals_label,
+        }

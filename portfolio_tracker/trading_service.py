@@ -1,15 +1,14 @@
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from .errors import (
     InsufficientCashError,
     InsufficientSharesError,
-    InvalidPriceError,
     InvalidQuantityError,
-    NoSelectedPortfolioError,
+    UnknownPortfolioError,
     UnknownTickerError,
 )
-from .portfolio_service import _replay_trades
+from .market_data import fetch_quote_price
 from .storage import (
     SessionLocal,
     get_asset_by_ticker,
@@ -21,207 +20,221 @@ from .storage import (
     update_shared_cash,
 )
 
-CASH_SCALE = Decimal("0.01")
-QUANTITY_SCALE = Decimal("0.000001")
-PRICE_SCALE = Decimal("0.0001")
+CASH_QUANT = Decimal("0.01")
+QTY_QUANT = Decimal("0.000001")
+PRICE_QUANT = Decimal("0.0001")
 
 
-def _quantize_value(raw_value, scale: Decimal, rounding=ROUND_HALF_UP) -> Decimal:
-    dec = Decimal(raw_value) if isinstance(raw_value, int) else raw_value
-    return dec.quantize(scale, rounding=rounding)
+def _to_decimal(value, error_cls) -> Decimal:
+    if isinstance(value, bool):
+        raise error_cls("Boolean is not a valid numeric value.")
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, AttributeError) as err:
+        raise error_cls("Invalid numeric value.") from err
+    if not dec.is_finite():
+        raise error_cls("Value must be finite.")
+    return dec
+
+
+def _quantize(value: Decimal, scale: Decimal) -> Decimal:
+    return Decimal(value).quantize(scale, rounding=ROUND_HALF_UP)
 
 
 class TradingService:
-    def __init__(self, asset_service, portfolio_service, session_factory=SessionLocal):
-        if asset_service is None:
-            raise ValueError("asset_service is required.")
-        if portfolio_service is None:
-            raise ValueError("portfolio_service is required.")
 
+    def __init__(
+        self,
+        asset_service=None,
+        portfolio_service=None,
+        session_factory=SessionLocal,
+        quote_fetcher=fetch_quote_price,
+    ):
         self.asset_service = asset_service
         self.portfolio_service = portfolio_service
-        self._session_factory = session_factory
+        self.session_factory = session_factory
+        self.quote_fetcher = quote_fetcher
 
-    def deposit_cash(self, amount):
-        validated_amount = self._validate_positive_decimal(
-            amount,
-            CASH_SCALE,
-            InvalidQuantityError,
-            "Deposit amount must be greater than zero.",
-        )
-        with session_scope(self._session_factory) as session:
-            record = get_shared_cash(session)
-            current_cash = (
-                _quantize_value(record.balance, CASH_SCALE)
-                if record is not None
+    def get_cash(self) -> Decimal:
+        with session_scope(self.session_factory) as session:
+            shared_cash = get_shared_cash(session)
+            if shared_cash is None:
+                return Decimal("0.00")
+            return _quantize(Decimal(shared_cash.balance), CASH_QUANT)
+
+    def deposit_cash(self, amount) -> Decimal:
+        dec_amount = _to_decimal(amount, InvalidQuantityError)
+        if dec_amount <= 0:
+            raise InvalidQuantityError("Deposit amount must be greater than zero.")
+
+        rounded_deposit = _quantize(dec_amount, CASH_QUANT)
+        if rounded_deposit <= 0:
+            raise InvalidQuantityError("Deposit amount is too small after rounding.")
+
+        with session_scope(self.session_factory) as session:
+            shared_cash = get_shared_cash(session)
+            current_balance = (
+                _quantize(Decimal(shared_cash.balance), CASH_QUANT)
+                if shared_cash is not None
                 else Decimal("0.00")
             )
-            new_balance = _quantize_value(current_cash + validated_amount, CASH_SCALE)
-            updated = update_shared_cash(session, new_balance)
-            return _quantize_value(updated.balance, CASH_SCALE)
+            updated = _quantize(current_balance + rounded_deposit, CASH_QUANT)
+            update_shared_cash(session, updated)
+            return updated
 
-    def get_cash(self):
-        with session_scope(self._session_factory) as session:
-            record = get_shared_cash(session)
-            if record is None:
-                return Decimal("0.00")
-            return _quantize_value(record.balance, CASH_SCALE)
+    def _current_position(self, session, portfolio_id: int, asset_id: int) -> tuple[Decimal, Decimal]:
+        trades = get_ordered_trades(session, portfolio_id=portfolio_id, asset_id=asset_id)
+        qty_held = Decimal("0.000000")
+        avg_cost = Decimal("0.000000")
 
-    def buy(self, ticker, quantity, price):
-        portfolio_name = self._require_selected_portfolio_name()
-        norm_ticker = ticker.strip().upper()
-        qty = self._validate_positive_decimal(
-            quantity,
-            QUANTITY_SCALE,
-            InvalidQuantityError,
-            "Quantity must be greater than zero.",
-        )
-        px = self._validate_positive_decimal(
-            price,
-            PRICE_SCALE,
-            InvalidPriceError,
-            "Buy price must be greater than zero.",
-        )
-        cost = _quantize_value(qty * px, CASH_SCALE)
+        for trade in trades:
+            qty = _quantize(Decimal(trade.quantity), QTY_QUANT)
+            price = _quantize(Decimal(trade.price), PRICE_QUANT)
+            side = (trade.side or "").upper()
+            if side == "BUY":
+                new_qty = _quantize(qty_held + qty, QTY_QUANT)
+                avg_cost = ((qty_held * avg_cost) + (qty * price)) / new_qty
+                qty_held = new_qty
+            elif side == "SELL":
+                qty_held = _quantize(qty_held - qty, QTY_QUANT)
+                if qty_held == 0:
+                    avg_cost = Decimal("0.000000")
 
-        with session_scope(self._session_factory) as session:
-            portfolio = get_portfolio_by_name(session, portfolio_name)
+        return qty_held, avg_cost
+
+    def buy(self, portfolio_name: str, ticker: str, quantity) -> dict:
+        clean_portfolio = (portfolio_name or "").strip()
+        norm_ticker = (ticker or "").strip().upper()
+        dec_qty = _to_decimal(quantity, InvalidQuantityError)
+        if dec_qty <= 0:
+            raise InvalidQuantityError("Buy quantity must be greater than zero.")
+
+        rounded_qty = _quantize(dec_qty, QTY_QUANT)
+        if rounded_qty <= 0:
+            raise InvalidQuantityError("Buy quantity is too small after rounding.")
+
+        with session_scope(self.session_factory) as session:
+            portfolio = get_portfolio_by_name(session, clean_portfolio)
             if portfolio is None:
-                raise NoSelectedPortfolioError("No portfolio is currently selected.")
+                raise UnknownPortfolioError(f"Unknown portfolio '{clean_portfolio}'.")
 
             asset = get_asset_by_ticker(session, norm_ticker)
             if asset is None:
-                raise UnknownTickerError(f"Ticker {norm_ticker} is not registered.")
+                raise UnknownTickerError(f"Unknown ticker '{norm_ticker}'.")
 
-            cash_record = get_shared_cash(session)
+        execution_price = _quantize(self.quote_fetcher(norm_ticker), PRICE_QUANT)
+        total_cost = _quantize(rounded_qty * execution_price, CASH_QUANT)
+
+        with session_scope(self.session_factory) as session:
+            portfolio = get_portfolio_by_name(session, clean_portfolio)
+            if portfolio is None:
+                raise UnknownPortfolioError(f"Unknown portfolio '{clean_portfolio}'.")
+
+            asset = get_asset_by_ticker(session, norm_ticker)
+            if asset is None:
+                raise UnknownTickerError(f"Unknown ticker '{norm_ticker}'.")
+
+            shared_cash = get_shared_cash(session)
             current_cash = (
-                _quantize_value(cash_record.balance, CASH_SCALE)
-                if cash_record is not None
+                _quantize(Decimal(shared_cash.balance), CASH_QUANT)
+                if shared_cash is not None
                 else Decimal("0.00")
             )
-            if cost > current_cash:
+            if current_cash < total_cost:
                 raise InsufficientCashError(
-                    f"Insufficient cash: need {cost:.2f}, available {current_cash:.2f}."
+                    f"Insufficient cash: need {total_cost}, have {current_cash}."
                 )
 
-            new_cash = _quantize_value(current_cash - cost, CASH_SCALE)
+            new_cash = _quantize(current_cash - total_cost, CASH_QUANT)
             update_shared_cash(session, new_cash)
             store_trade(
                 session,
                 portfolio_id=portfolio.id,
                 asset_id=asset.id,
                 side="BUY",
-                quantity=qty,
-                price=px,
+                quantity=rounded_qty,
+                price=execution_price,
                 executed_at=datetime.now(timezone.utc),
             )
 
         return {
-            "side": "BUY",
+            "portfolio": clean_portfolio,
             "ticker": norm_ticker,
-            "quantity": qty,
-            "price": px,
-            "total": cost,
+            "side": "BUY",
+            "quantity": rounded_qty,
+            "price": execution_price,
+            "total": total_cost,
         }
 
-    def sell(self, ticker, quantity, price):
-        portfolio_name = self._require_selected_portfolio_name()
-        norm_ticker = ticker.strip().upper()
-        qty = self._validate_positive_decimal(
-            quantity,
-            QUANTITY_SCALE,
-            InvalidQuantityError,
-            "Quantity must be greater than zero.",
-        )
-        px = self._validate_non_negative_decimal(price, PRICE_SCALE)
+    def sell(self, portfolio_name: str, ticker: str, quantity) -> dict:
+        clean_portfolio = (portfolio_name or "").strip()
+        norm_ticker = (ticker or "").strip().upper()
+        dec_qty = _to_decimal(quantity, InvalidQuantityError)
+        if dec_qty <= 0:
+            raise InvalidQuantityError("Sell quantity must be greater than zero.")
 
-        with session_scope(self._session_factory) as session:
-            portfolio = get_portfolio_by_name(session, portfolio_name)
+        rounded_qty = _quantize(dec_qty, QTY_QUANT)
+        if rounded_qty <= 0:
+            raise InvalidQuantityError("Sell quantity is too small after rounding.")
+
+        with session_scope(self.session_factory) as session:
+            portfolio = get_portfolio_by_name(session, clean_portfolio)
             if portfolio is None:
-                raise NoSelectedPortfolioError("No portfolio is currently selected.")
+                raise UnknownPortfolioError(f"Unknown portfolio '{clean_portfolio}'.")
 
             asset = get_asset_by_ticker(session, norm_ticker)
             if asset is None:
-                raise UnknownTickerError(f"Ticker {norm_ticker} is not registered.")
+                raise UnknownTickerError(f"Unknown ticker '{norm_ticker}'.")
 
-            asset_trades = get_ordered_trades(
-                session, portfolio_id=portfolio.id, asset_id=asset.id
-            )
-            positions, _ = _replay_trades(asset_trades)
-            position = positions.get(norm_ticker)
-            if position is None or position.quantity < qty:
-                available = (
-                    _quantize_value(position.quantity, QUANTITY_SCALE)
-                    if position is not None
-                    else Decimal("0.000000")
-                )
+            qty_held, avg_cost = self._current_position(session, portfolio.id, asset.id)
+            if qty_held < rounded_qty:
                 raise InsufficientSharesError(
-                    f"Insufficient shares for {norm_ticker}: need {qty}, available {available}."
+                    f"Insufficient shares of {norm_ticker}: have {qty_held}, tried to sell {rounded_qty}."
                 )
 
-            avg_cost = Decimal(position.avg_cost)
-            realized_gain = _quantize_value((px - avg_cost) * qty, CASH_SCALE)
-            proceeds = _quantize_value(px * qty, CASH_SCALE)
+        execution_price = _quantize(self.quote_fetcher(norm_ticker), PRICE_QUANT)
+        proceeds = _quantize(rounded_qty * execution_price, CASH_QUANT)
+        realized_gain = _quantize((execution_price - avg_cost) * rounded_qty, CASH_QUANT)
 
-            cash_record = get_shared_cash(session)
+        with session_scope(self.session_factory) as session:
+            portfolio = get_portfolio_by_name(session, clean_portfolio)
+            if portfolio is None:
+                raise UnknownPortfolioError(f"Unknown portfolio '{clean_portfolio}'.")
+
+            asset = get_asset_by_ticker(session, norm_ticker)
+            if asset is None:
+                raise UnknownTickerError(f"Unknown ticker '{norm_ticker}'.")
+
+            qty_held_final, _ = self._current_position(session, portfolio.id, asset.id)
+            if qty_held_final < rounded_qty:
+                raise InsufficientSharesError(
+                    f"Insufficient shares of {norm_ticker}: have {qty_held_final}, tried to sell {rounded_qty}."
+                )
+
+            shared_cash = get_shared_cash(session)
             current_cash = (
-                _quantize_value(cash_record.balance, CASH_SCALE)
-                if cash_record is not None
+                _quantize(Decimal(shared_cash.balance), CASH_QUANT)
+                if shared_cash is not None
                 else Decimal("0.00")
             )
-            new_cash = _quantize_value(current_cash + proceeds, CASH_SCALE)
+            new_cash = _quantize(current_cash + proceeds, CASH_QUANT)
             update_shared_cash(session, new_cash)
-
             store_trade(
                 session,
                 portfolio_id=portfolio.id,
                 asset_id=asset.id,
                 side="SELL",
-                quantity=qty,
-                price=px,
+                quantity=rounded_qty,
+                price=execution_price,
                 executed_at=datetime.now(timezone.utc),
             )
 
         return {
-            "side": "SELL",
+            "portfolio": clean_portfolio,
             "ticker": norm_ticker,
-            "quantity": qty,
-            "price": px,
+            "side": "SELL",
+            "quantity": rounded_qty,
+            "price": execution_price,
             "proceeds": proceeds,
             "realized_gain": realized_gain,
         }
-
-    def _require_selected_portfolio_name(self) -> str:
-        selected = getattr(self.portfolio_service, "selected_portfolio", None)
-        if selected is not None:
-            return selected.name if hasattr(selected, "name") else str(selected)
-
-        selected_name = getattr(self.portfolio_service, "selected_portfolio_name", None)
-        if selected_name:
-            return selected_name
-
-        raise NoSelectedPortfolioError("No portfolio is currently selected.")
-
-    @staticmethod
-    def _validate_positive_decimal(value, scale: Decimal, error_cls, message) -> Decimal:
-        if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
-            raise error_cls(message)
-        dec = Decimal(value) if isinstance(value, int) else value
-        if not dec.is_finite():
-            raise error_cls(message)
-        quantized = dec.quantize(scale, rounding=ROUND_HALF_UP)
-        if quantized <= 0:
-            raise error_cls(message)
-        return quantized
-
-    @staticmethod
-    def _validate_non_negative_decimal(value, scale: Decimal) -> Decimal:
-        if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
-            raise InvalidPriceError("Sell price must be finite and zero or greater.")
-        dec = Decimal(value) if isinstance(value, int) else value
-        if not dec.is_finite():
-            raise InvalidPriceError("Sell price must be finite and zero or greater.")
-        quantized = dec.quantize(scale, rounding=ROUND_HALF_UP)
-        if quantized < 0:
-            raise InvalidPriceError("Sell price must be finite and zero or greater.")
-        return quantized
